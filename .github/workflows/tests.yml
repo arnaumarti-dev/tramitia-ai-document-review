@@ -57,6 +57,12 @@ jobs:
           python -m scripts.premerge_migration_probe verify
       - name: Verify pg_dump backup and recovery with fictitious tenant records
         run: python -m scripts.premerge_backup_restore_probe
+      - name: Install age for encrypted synthetic backup rehearsal
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends age
+      - name: Verify authenticated encrypted backup and isolated restore
+        run: python -m scripts.encrypted_backup_restore_probe
       - name: Run unit and PostgreSQL isolation tests
         run: python -m unittest discover -s tests -v
 
