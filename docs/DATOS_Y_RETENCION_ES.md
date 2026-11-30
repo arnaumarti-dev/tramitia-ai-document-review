@@ -57,6 +57,8 @@ Los plazos de conservación y la base jurídica han de aprobarse antes de un pil
 
 ## Riesgos y obligaciones
 
+Consultar [preparación operativa de privacidad AUD-B04](AUD_B04_PRIVACIDAD_OPERATIVA_ES.md): ficha de encargo, RAT, derechos, incidentes, EIPD y criterios de aprobación. Borrador no aprobado; solo laboratorio.
+
 Completar una revisión independiente de seguridad del parser, permisos
 y despliegue TLS; completar trazabilidad de listados, autenticación y
 acciones administrativas; respuesta a incidentes, contrato con

@@ -48,7 +48,9 @@ No ofrecerlo hasta que se hayan completado, documentado y verificado:
       inicial de borrados, no una auditoría completa de accesos. Consulta
       [DATOS_Y_RETENCION_ES.md](DATOS_Y_RETENCION_ES.md).
 - [ ] Revisión RGPD, base jurídica, roles de responsable/encargado,
-      contrato adecuado y evaluación de impacto si corresponde.
+      contrato adecuado y evaluación de impacto si corresponde. Véase el
+      [borrador operativo AUD-B04](AUD_B04_PRIVACIDAD_OPERATIVA_ES.md),
+      cuyas aprobaciones siguen pendientes.
 - [ ] Ensayos con casos representativos autorizados, tasa de falsos positivos,
       revisión humana y límites claros de responsabilidad.
 - [ ] Soporte, condiciones comerciales, facturación y procedimiento de incidencias.
