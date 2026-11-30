@@ -5,12 +5,14 @@ No plaintext dump file, no key reuse, no production or remote destination.
 """
 from pathlib import Path
 import os
+import secrets
 import subprocess
 import tempfile
 
 from psycopg2 import sql
 
 from scripts import premerge_backup_restore_probe as fixture
+from scripts import deletion_evidence as evidence
 from app.repository import delete_analysis
 
 RESTORED_DB = "tramitia_encrypted_restore_ci"
@@ -88,6 +90,17 @@ def _assert_empty(conn):
     conn.rollback()
 
 
+def _load_sealed_event(backup, journal_path, checkpoint_path, key_path, identity):
+    # Check protected reference before attempting to decrypt. The independent
+    # checkpoint is deliberately not restored from the database backup.
+    sealed = evidence.read_private(journal_path)
+    expected = evidence.read_private(checkpoint_path)
+    key = evidence.read_private(key_path)
+    evidence.verify_checkpoint(backup, sealed, key, expected)
+    plain = _run(["/usr/bin/age", "-d", "-i", str(identity)], data=sealed)
+    return evidence.decode_event(backup, plain)
+
+
 def _extra_fixtures(conn, org):
     """Two additional synthetic reports: one to delete, one in another tenant."""
     try:
@@ -116,7 +129,7 @@ def _extra_fixtures(conn, org):
 
 def _capture_test_deletion(source, org, actor, report):
     # Read the actual committed application event AFTER the backup. Keep
-    # only this minimal tuple outside the restored snapshot, in CI memory.
+    # only this minimal tuple; the caller seals it outside the snapshot.
     if not delete_analysis(report, org, actor):
         raise RuntimeError("Synthetic deletion did not succeed")
     with source.cursor() as cur:
@@ -218,7 +231,9 @@ def main():
         # Separate temporary locations: only ciphertext is stored in the
         # backup directory. Keys are generated for this disposable drill.
         with tempfile.TemporaryDirectory(prefix="tramitia-age-keys-") as keys, \
-                tempfile.TemporaryDirectory(prefix="tramitia-age-backup-") as backups:
+                tempfile.TemporaryDirectory(prefix="tramitia-age-backup-") as backups, \
+                tempfile.TemporaryDirectory(prefix="tramitia-deletion-journal-") as journal_dir, \
+                tempfile.TemporaryDirectory(prefix="tramitia-deletion-checkpoint-") as checkpoint_dir:
             identity = Path(keys) / "identity.txt"
             wrong_identity = Path(keys) / "unrelated.txt"
             recipient = _new_identity(identity)
@@ -234,6 +249,28 @@ def main():
             del plain, encrypted
             ciphertext = backup.read_bytes()
             event = _capture_test_deletion(source, org, actor, report)
+            journal_path = Path(journal_dir) / "deletion.age"
+            checkpoint_path = Path(checkpoint_dir) / "checkpoint.mac"
+            key_path = Path(keys) / "checkpoint.key"
+            key = secrets.token_bytes(32)
+            sealed = _run(["/usr/bin/age", "-r", recipient],
+                          data=evidence.encode_event(ciphertext, event))
+            evidence.write_private(journal_path, sealed)
+            evidence.write_private(checkpoint_path, evidence.checkpoint(ciphertext, sealed, key))
+            evidence.write_private(key_path, key)
+            del event, sealed, key
+            # Reopen the files, not a retained in-memory deletion tuple.
+            # Negative checks are done before any restoration.
+            for altered_backup in (ciphertext[:-1], ciphertext + b"wrong-backup"):
+                try:
+                    _load_sealed_event(altered_backup, journal_path, checkpoint_path,
+                                       key_path, identity)
+                except ValueError:
+                    pass
+                else:
+                    raise RuntimeError("Evidence accepted for wrong backup")
+            event = _load_sealed_event(ciphertext, journal_path, checkpoint_path,
+                                       key_path, identity)
             with admin.cursor() as cur:
                 cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(RESTORED_DB)))
                 created = True
@@ -267,6 +304,7 @@ def main():
             finally:
                 target.close()
         print("CI: encrypted backup restored; tampering, truncation and wrong key rejected")
+        print("CI: sealed deletion evidence reopened and bound to the encrypted backup")
         print("CI: post-backup deletion reconciled twice; other reports and tenant preserved")
     finally:
         try:
