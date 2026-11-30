@@ -53,9 +53,7 @@ Los plazos de conservación y la base jurídica han de aprobarse antes de un pil
 | Copias JSON en dispositivos | Fuera de la API | Normas de exportación y gestión de copias |
 | Cuentas y contadores | Por definir | Cierre de cuentas y eliminación de temporales |
 
-**No se ha programado ningún borrado automático.** Antes de ello se debe
-aprobar una política y probar una purga simulada con alcance por organización,
-respaldo controlado, trazabilidad y restauración verificada.
+**No se ha programado ningún borrado automático.** La [simulación AUD-B04](AUD_B04_RETENTION_PREVIEW_ES.md) cuenta candidatos por organización con una transacción de solo lectura y fechas explícitas. No borra ni aprueba plazos; falta un procedimiento de supresión autorizado, respaldo controlado, trazabilidad y restauración verificada.
 
 ## Riesgos y obligaciones
 
