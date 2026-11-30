@@ -20,6 +20,18 @@ def _digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _lock_organization(cursor, organization_id: int) -> bool:
+    # Serialize invitation issuance and consumption within this organization.
+    # NO KEY UPDATE permits foreign-key checks but excludes another invitation
+    # transaction or an administrative update of the organization row.
+    cursor.execute(
+        """SELECT id FROM organizations WHERE id = %s AND is_active
+           FOR NO KEY UPDATE""",
+        (organization_id,),
+    )
+    return cursor.fetchone() is not None
+
+
 def create_invitation(organization_id: int, actor_id: int, email: str, role: str) -> str:
     if role not in ("employee", "admin"):
         raise StaffForbidden()
@@ -27,6 +39,8 @@ def create_invitation(organization_id: int, actor_id: int, email: str, role: str
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+            if not _lock_organization(cursor, organization_id):
+                raise StaffForbidden()
             actor_role = _actor_role(cursor, organization_id, actor_id)
             if role == "admin" and actor_role != "owner":
                 raise StaffForbidden()
@@ -68,6 +82,16 @@ def accept_invitation(token: str, password: str) -> None:
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+            # First resolve scope without locking an invitation; acquire the
+            # organization lock in the same order as issuance, then re-read.
+            digest = _digest(token)
+            cursor.execute(
+                "SELECT organization_id FROM staff_invitations WHERE token_hash = %s",
+                (digest,),
+            )
+            scope = cursor.fetchone()
+            if not scope or not _lock_organization(cursor, scope["organization_id"]):
+                raise InvalidInvitation()
             cursor.execute(
                 """
                 SELECT i.id, i.email, i.role, i.organization_id
@@ -76,17 +100,27 @@ def accept_invitation(token: str, password: str) -> None:
                 JOIN memberships inviter ON inviter.organization_id = i.organization_id
                     AND inviter.user_id = i.invited_by
                 JOIN users u ON u.id = i.invited_by
-                WHERE i.token_hash = %s AND i.consumed_at IS NULL
-                  AND i.revoked_at IS NULL AND i.expires_at > NOW()
+                WHERE i.token_hash = %s AND i.organization_id = %s
+                  AND i.consumed_at IS NULL AND i.revoked_at IS NULL
+                  AND i.expires_at > clock_timestamp()
                   AND o.is_active AND u.is_active AND inviter.is_active
                   AND inviter.role IN ('owner','admin')
                   AND (i.role = 'employee' OR inviter.role = 'owner')
                 FOR UPDATE OF i
+                FOR SHARE OF inviter, u
                 """,
-                (_digest(token),),
+                (digest, scope["organization_id"]),
             )
             invitation = cursor.fetchone()
             if not invitation:
+                raise InvalidInvitation()
+            # A row lock may have waited beyond expiry. Recheck using wall
+            # clock after locking, not the transaction's fixed NOW().
+            cursor.execute(
+                "SELECT expires_at > clock_timestamp() AS valid FROM staff_invitations WHERE id = %s",
+                (invitation["id"],),
+            )
+            if not cursor.fetchone()["valid"]:
                 raise InvalidInvitation()
             cursor.execute(
                 """
