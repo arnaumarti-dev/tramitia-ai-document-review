@@ -1,0 +1,23 @@
+# LAB ONLY. Docker group is root-equivalent; separate from FastAPI.
+[Unit]
+Description=Reap expired disposable TramitIA PDF jobs (dedicated lab daemon)
+After=docker.service
+
+[Service]
+Type=oneshot
+User=tramitia-broker
+Group=tramitia-web
+SupplementaryGroups=docker
+WorkingDirectory=/opt/tramitia
+ExecStart=/opt/tramitia/.venv/bin/python -m scripts.reap_pdf_jobs
+Environment=PYTHONDONTWRITEBYTECODE=1
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+UMask=0077
+LimitCORE=0
+TimeoutStartSec=45

@@ -1,0 +1,12 @@
+# LAB ONLY: install and enable explicitly on the dedicated Docker host.
+[Unit]
+Description=Check expired disposable TramitIA PDF jobs independently of broker
+
+[Timer]
+OnBootSec=10s
+OnUnitInactiveSec=10s
+AccuracySec=1s
+Unit=tramitia-pdf-reaper.service
+
+[Install]
+WantedBy=timers.target

@@ -75,6 +75,13 @@ jobs:
           TRAMITIA_CONTAINER_PDF_TEST: "1"
         run: python -m unittest discover -s tests -p test_pdf_container.py -v
 
+      - name: Verify independent disposable PDF orphan cleanup
+        env:
+          TRAMITIA_PDF_WORKER_BACKEND: container
+          TRAMITIA_PDF_WORKER_IMAGE: tramitia-pdf-worker:ci
+          TRAMITIA_CONTAINER_PDF_TEST: "1"
+        run: python -m unittest discover -s tests -p test_pdf_reaper.py -v
+
       - name: Build pre-isolated daemonless PDF broker image
         run: docker build -f Dockerfile.pdf-broker -t tramitia-pdf-broker:ci .
       - name: Verify daemonless broker has no Docker, network or credentials
