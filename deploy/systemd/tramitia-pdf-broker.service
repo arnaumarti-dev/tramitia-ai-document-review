@@ -17,6 +17,8 @@ RuntimeDirectoryMode=0750
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
 Environment=TRAMITIA_PDF_WORKER_BACKEND=container
+Environment=TRAMITIA_PDF_REQUIRE_REAPER=1
+ReadWritePaths=/run/tramitia-pdf-health
 Environment=TRAMITIA_PDF_WORKER_IMAGE=tramitia-pdf-worker:local
 Environment=TRAMITIA_BROKER_SOCKET=/run/tramitia/pdf-broker.sock
 Environment=TRAMITIA_BROKER_SOCKET_GROUP=tramitia-web

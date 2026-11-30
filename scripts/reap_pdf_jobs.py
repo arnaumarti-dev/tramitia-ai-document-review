@@ -8,6 +8,8 @@ import re
 import subprocess
 import sys
 
+from app import pdf_job_health
+
 ENGINE = ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"]
 ENV = {"PATH": "/usr/bin:/bin", "LANG": "C"}
 LABEL = "org.tramitia.pdf-worker=disposable"
@@ -96,7 +98,12 @@ def reap_expired(*, now=None):
 
 def main():
     try:
+        require_reaper = pdf_job_health.required()
+        if require_reaper:
+            pdf_job_health.invalidate()
         count = reap_expired()
+        if require_reaper:
+            pdf_job_health.publish()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         print("FAIL: PDF job cleanup could not be verified; inspect lab daemon",
               file=sys.stderr)

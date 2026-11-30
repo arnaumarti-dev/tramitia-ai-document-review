@@ -351,6 +351,27 @@ def _run_disposable_container(
             or "--rm" not in command):
         raise PdfProcessingError(503, "Configuración del contenedor PDF no válida.")
     engine = command[:3]
+    from app import pdf_job_health
+    try:
+        require_reaper = pdf_job_health.required()
+        if require_reaper:
+            pdf_job_health.verify()
+            # Single trusted broker, one active slot. Refuse even a young
+            # orphan or unexpected labeled container; never launch another.
+            existing = subprocess.run(
+                engine + ["ps", "--all", "--filter", "label=" + _CONTAINER_LABEL,
+                          "--format", "{{.ID}}"],
+                env=environment, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=2, check=True,
+            )
+            if existing.stdout.strip():
+                raise RuntimeError("Prior disposable PDF job still exists")
+            pdf_job_health.verify()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise PdfProcessingError(
+            503, "El supervisor de PDF no está disponible o quedan trabajos pendientes."
+        ) from exc
     try:
         return _run_bounded_worker(command, data, environment)
     finally:
@@ -373,6 +394,12 @@ def _run_disposable_container(
             if remaining.stdout.strip():
                 raise RuntimeError("Disposable PDF container still exists")
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            if require_reaper:
+                try:
+                    pdf_job_health.invalidate()
+                except (OSError, RuntimeError):
+                    # No success is returned. Admission also checks the daemon.
+                    pass
             raise PdfProcessingError(
                 503, "No se pudo confirmar la eliminación del contenedor PDF."
             ) from exc

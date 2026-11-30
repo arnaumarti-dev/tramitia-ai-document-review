@@ -11,6 +11,8 @@ SupplementaryGroups=docker
 WorkingDirectory=/opt/tramitia
 ExecStart=/opt/tramitia/.venv/bin/python -m scripts.reap_pdf_jobs
 Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TRAMITIA_PDF_REQUIRE_REAPER=1
+ReadWritePaths=/run/tramitia-pdf-health
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
