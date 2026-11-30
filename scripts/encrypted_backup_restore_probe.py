@@ -13,6 +13,7 @@ from psycopg2 import sql
 
 from scripts import premerge_backup_restore_probe as fixture
 from scripts import deletion_evidence as evidence
+from scripts import deletion_delivery as delivery
 from app.repository import delete_analysis
 
 RESTORED_DB = "tramitia_encrypted_restore_ci"
@@ -127,23 +128,21 @@ def _extra_fixtures(conn, org):
         raise
 
 
-def _capture_test_deletion(source, org, actor, report):
-    # Read the actual committed application event AFTER the backup. Keep
-    # only this minimal tuple; the caller seals it outside the snapshot.
-    if not delete_analysis(report, org, actor):
-        raise RuntimeError("Synthetic deletion did not succeed")
+def _read_test_deletion(source, org, actor, report):
+    # Re-read the committed transaction on every delivery attempt. This
+    # synthetic scope is explicit; no high-water cursor or event purging.
     with source.cursor() as cur:
         cur.execute(
-            """SELECT organization_id,actor_user_id,analysis_id,action,occurred_at
+            """SELECT id,organization_id,actor_user_id,analysis_id,action,occurred_at
                FROM analysis_deletion_audit
                WHERE organization_id=%s AND analysis_id=%s""", (org, report),
         )
         events = cur.fetchall()
-        if len(events) != 1 or events[0][:4] != (org, actor, report, "analysis.deleted"):
+        if len(events) != 1 or events[0][1:5] != (org, actor, report, "analysis.deleted"):
             raise RuntimeError("Missing or ambiguous synthetic deletion evidence")
-        event = events[0]
+        event_id, *event = events[0]
     source.rollback()
-    return event
+    return event_id, tuple(event)
 
 
 def _reconcile_test_deletion(target, event, *, org, actor, report):
@@ -248,13 +247,41 @@ def main():
             _write_private(backup, encrypted)
             del plain, encrypted
             ciphertext = backup.read_bytes()
-            event = _capture_test_deletion(source, org, actor, report)
+            if not delete_analysis(report, org, actor):
+                raise RuntimeError("Synthetic deletion did not succeed")
+            event_id, event = _read_test_deletion(source, org, actor, report)
             journal_path = Path(journal_dir) / "deletion.age"
             checkpoint_path = Path(checkpoint_dir) / "checkpoint.mac"
             key_path = Path(keys) / "checkpoint.key"
             key = secrets.token_bytes(32)
-            sealed = _run(["/usr/bin/age", "-r", recipient],
-                          data=evidence.encode_event(ciphertext, event))
+            sink_path = Path(journal_dir) / "delivery.sqlite3"
+
+            def seal(raw):
+                return _run(["/usr/bin/age", "-r", recipient], data=raw)
+
+            def unseal(raw):
+                return _run(["/usr/bin/age", "-d", "-i", str(identity)], data=raw)
+
+            def unavailable(_raw):
+                raise RuntimeError("Synthetic external delivery interruption")
+
+            try:
+                delivery.deliver(sink_path, ciphertext, event_id, event, key,
+                                 seal=unavailable, unseal=unseal)
+            except RuntimeError as exc:
+                if str(exc) != "Synthetic external delivery interruption":
+                    raise
+            else:
+                raise RuntimeError("Expected failed delivery")
+            # No deletion is retried: the committed audit row survives.
+            reread_id, reread_event = _read_test_deletion(source, org, actor, report)
+            if (reread_id, reread_event) != (event_id, event):
+                raise RuntimeError("Source event lost after delivery interruption")
+            sealed = delivery.deliver(sink_path, ciphertext, reread_id, reread_event,
+                                      key, seal=seal, unseal=unseal)
+            if delivery.deliver(sink_path, ciphertext, reread_id, reread_event,
+                                key, seal=unavailable, unseal=unseal) != sealed:
+                raise RuntimeError("Duplicate delivery did not reuse committed receipt")
             evidence.write_private(journal_path, sealed)
             evidence.write_private(checkpoint_path, evidence.checkpoint(ciphertext, sealed, key))
             evidence.write_private(key_path, key)
@@ -304,6 +331,7 @@ def main():
             finally:
                 target.close()
         print("CI: encrypted backup restored; tampering, truncation and wrong key rejected")
+        print("CI: interrupted delivery retried from committed audit without duplication")
         print("CI: sealed deletion evidence reopened and bound to the encrypted backup")
         print("CI: post-backup deletion reconciled twice; other reports and tenant preserved")
     finally:
