@@ -1,13 +1,17 @@
 """Check container runtime restrictions without any customer files."""
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
-from app.pdf_processing import _worker_launch, parse_pdf_document
+from app.pdf_processing import (
+    PdfProcessingError, _run_disposable_container, _worker_launch, parse_pdf_document,
+)
 from scripts.generate_demo_pdf import make_demo_pdf
 
 
@@ -50,6 +54,52 @@ class ContainerWorkerOptionsTests(unittest.TestCase):
         self.assertNotIn("DOCKER_CONTEXT", env)
         self.assertNotIn("TRAMITIA_JWT_SECRET", env)
         self.assertNotIn("POSTGRES_PASSWORD", env)
+
+        name = command[command.index("--name") + 1]
+        self.assertRegex(name, r"^tramitia-pdf-job-[0-9a-f]{32}$")
+        self.assertIn("org.tramitia.pdf-worker=disposable", command)
+        with patch.dict(os.environ, {"TRAMITIA_PDF_WORKER_BACKEND": "container"}):
+            second, _ = _worker_launch(50, 200_000)
+        self.assertNotEqual(name, second[second.index("--name") + 1])
+
+    def test_cleanup_targets_only_named_job_and_fails_closed_when_unconfirmed(self):
+        with patch.dict(os.environ, {"TRAMITIA_PDF_WORKER_BACKEND": "container"}):
+            command, env = _worker_launch(50, 200_000)
+        name = command[command.index("--name") + 1]
+        good = subprocess.CompletedProcess(command, 0, stdout=b"ok")
+        for remaining in (b"", (name + "\n").encode()):
+            with self.subTest(remaining=remaining), patch(
+                "app.pdf_processing._run_bounded_worker", return_value=good
+            ), patch("app.pdf_processing.subprocess.run", side_effect=[
+                subprocess.CompletedProcess([], 1),  # --rm may already have won
+                subprocess.CompletedProcess([], 0, stdout=remaining),
+            ]) as docker:
+                if remaining:
+                    with self.assertRaises(PdfProcessingError) as err:
+                        _run_disposable_container(command, b"fictional", env)
+                    self.assertEqual(err.exception.status_code, 503)
+                else:
+                    self.assertIs(_run_disposable_container(command, b"fictional", env), good)
+                self.assertEqual(docker.call_args_list[0].args[0],
+                                 command[:3] + ["rm", "--force", name])
+                self.assertEqual(docker.call_args_list[1].args[0],
+                                 command[:3] + ["ps", "--all", "--filter",
+                                                "name=^/" + name + "$", "--format", "{{.Names}}"])
+
+    def test_cleanup_attempted_after_worker_failure(self):
+        with patch.dict(os.environ, {"TRAMITIA_PDF_WORKER_BACKEND": "container"}):
+            command, env = _worker_launch(50, 200_000)
+        with patch("app.pdf_processing._run_bounded_worker",
+                   side_effect=PdfProcessingError(422, "synthetic timeout")), patch(
+            "app.pdf_processing.subprocess.run", side_effect=[
+                subprocess.CompletedProcess([], 0),
+                subprocess.CompletedProcess([], 0, stdout=b""),
+            ]
+        ) as docker:
+            with self.assertRaises(PdfProcessingError) as err:
+                _run_disposable_container(command, b"fictional", env)
+            self.assertEqual(err.exception.status_code, 422)
+            self.assertEqual(docker.call_count, 2)
 
 
 @unittest.skipUnless(
@@ -96,6 +146,63 @@ class RealContainerWorkerTests(unittest.TestCase):
             )
             self.assertEqual(output.returncode, 0, output.stderr.decode("utf-8", "replace"))
             self.assertIn(b"sandbox-probes-pass", output.stdout)
+
+
+    def _probe_command(self, script):
+        command, env = _worker_launch(50, 200_000)
+        image = command[-3]
+        command[-3:] = ["--entrypoint", "python", image, "-I", "-c", script]
+        return command, env
+
+    def _matching_names(self, command, env, *, all_containers=True):
+        name = command[command.index("--name") + 1]
+        flags = ["--all"] if all_containers else []
+        return subprocess.check_output(
+            command[:3] + ["ps", *flags, "--filter", "name=^/" + name + "$",
+                           "--format", "{{.Names}}"],
+            env=env, timeout=3,
+        ).strip()
+
+    def test_each_document_gets_new_container_and_no_prior_scratch(self):
+        script = (
+            "from pathlib import Path;import socket,sys;"
+            "sys.stdin.buffer.read();"
+            "p=Path('/tmp/tramitia-synthetic-job-marker');"
+            "assert not p.exists();p.write_text('fictional');"
+            "print(socket.gethostname())"
+        )
+        identities = []
+        for _ in range(2):
+            command, env = self._probe_command(script)
+            result = _run_disposable_container(command, b"fictional", env)
+            self.assertEqual(result.returncode, 0)
+            identities.append(result.stdout.strip())
+            self.assertEqual(self._matching_names(command, env), b"")
+        self.assertNotEqual(identities[0], identities[1])
+        self.assertTrue(all(identities))
+
+    def test_timeout_removes_actual_running_container(self):
+        command, env = self._probe_command(
+            "import sys,time;sys.stdin.buffer.read();time.sleep(60)"
+        )
+        # Observe an actual live container before triggering cleanup. Only
+        # this disposable synthetic worker sleeps; no real PDF is used.
+        with patch("app.pdf_processing.MAX_WORKER_SECONDS", 8):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(_run_disposable_container, command, b"fictional", env)
+                deadline = time.monotonic() + 6
+                seen_running = False
+                while time.monotonic() < deadline:
+                    if self._matching_names(command, env, all_containers=False):
+                        seen_running = True
+                        break
+                    time.sleep(0.1)
+                self.assertTrue(seen_running, "Test did not observe a live container")
+                with self.assertRaises(PdfProcessingError) as err:
+                    future.result(timeout=20)
+                self.assertEqual(err.exception.status_code, 422)
+        self.assertEqual(self._matching_names(command, env), b"")
+        self.assertEqual(parse_pdf_document(make_demo_pdf())[1], 1)
 
 
 if __name__ == "__main__":
