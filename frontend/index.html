@@ -24,6 +24,8 @@
       <h2>Aceptar invitación a TramitIA</h2>
       <p>Establece tu propia contraseña; el responsable de la gestoría no la conocerá.</p>
       <form id="inviteAcceptForm" class="login-form">
+        <label for="inviteEmailProof">Código recibido por correo (si se requiere)</label>
+        <input id="inviteEmailProof" type="password" maxlength="64" autocomplete="off" />
         <label for="inviteNewPassword">Nueva contraseña (mínimo 12 caracteres)</label>
         <input id="inviteNewPassword" type="password" minlength="12" maxlength="128" autocomplete="new-password" required />
         <label for="inviteConfirmPassword">Confirmar contraseña</label>

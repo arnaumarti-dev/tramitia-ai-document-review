@@ -15,6 +15,7 @@ from app.auth import Principal, authenticate, current_principal, issue_token, TO
 from app.staff import (StaffForbidden, StaffConflict, StaffNotFound,
                        list_staff as staff_list, disable_staff as staff_disable)
 from app.invitations import create_invitation, accept_invitation, InvalidInvitation
+from app.invitation_email import InvitationDeliveryUnavailable
 from app.passwords import change_password, InvalidPassword
 from app.pdf_processing import parse_pdf_document, PdfProcessingError
 from app.analysis_rate_limit import (
@@ -138,6 +139,7 @@ class InviteStaffRequest(BaseModel):
 class AcceptInvitationRequest(BaseModel):
     token: str = Field(min_length=20, max_length=200)
     password: str = Field(min_length=12, max_length=128)
+    email_proof: str | None = Field(default=None, max_length=64)
 
 
 class ChangePasswordRequest(BaseModel):
@@ -149,7 +151,12 @@ class ChangePasswordRequest(BaseModel):
 def accept_staff_invitation(request: AcceptInvitationRequest, client_request: Request):
     _consume_peer_budget(client_request, "invitation")
     try:
-        accept_invitation(request.token, request.password)
+        if request.email_proof is None:
+            accept_invitation(request.token, request.password)
+        else:
+            accept_invitation(request.token, request.password, request.email_proof)
+    except InvitationDeliveryUnavailable:
+        raise HTTPException(status_code=503, detail="Verificación de invitaciones no disponible.") from None
     except InvalidInvitation as exc:
         raise HTTPException(
             status_code=400, detail="Invitación inválida, caducada o ya utilizada."
@@ -200,8 +207,11 @@ def invite_staff_member(request: InviteStaffRequest,
                                   email, request.role)
     except (StaffForbidden, StaffConflict) as exc:
         raise _staff_error(exc) from exc
-    # Token is disclosed once to the manager; store only its digest server-side.
-    return {"invite_token": token, "expires_in": 24 * 60 * 60}
+    except InvitationDeliveryUnavailable:
+        raise HTTPException(status_code=503, detail="No se pudo entregar la verificación. Reemite la invitación.") from None
+    # The proof is never returned to the manager.
+    return {"invite_token": token, "expires_in": 24 * 60 * 60,
+            "email_verification_required": token.startswith("v2.")}
 
 
 @app.post("/staff/{user_id}/disable")

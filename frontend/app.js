@@ -198,7 +198,9 @@ const API = ""; // relative API: same backend that serves this frontend
         $("staffInviteLink").value = link;
         $("staffInviteLinkPanel").hidden = false;
         $("staffEmail").value = "";
-        $("staffSuccess").textContent = "Invitación creada. Envía el enlace de forma privada; caduca en 24 horas.";
+        $("staffSuccess").textContent = result.email_verification_required
+          ? "Invitación creada. Código enviado al destinatario. Comparte el enlace por un canal independiente."
+          : "Invitación creada. Envía el enlace de forma privada; caduca en 24 horas.";
       } catch (error) {
         if (isCurrentSession(requestToken, requestGeneration)) {
           $("staffError").textContent = error.message || "No se pudo añadir el empleado.";
@@ -270,11 +272,13 @@ const API = ""; // relative API: same backend that serves this frontend
           body: JSON.stringify({
             token: pendingInviteToken,
             password: $("inviteNewPassword").value,
+            ...($("inviteEmailProof").value.trim() ? { email_proof: $("inviteEmailProof").value.trim() } : {}),
           }),
         });
         if (inviteSession !== sessionGeneration || pendingInviteToken !== inviteToken) return;
         if (!response.ok) throw new Error("Invitación inválida, caducada o ya utilizada.");
         pendingInviteToken = null;
+        $("inviteEmailProof").value = "";
         $("inviteNewPassword").value = "";
         $("inviteConfirmPassword").value = "";
         $("invitePanel").hidden = true;
