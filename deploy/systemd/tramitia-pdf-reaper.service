@@ -23,3 +23,6 @@ IPAddressDeny=any
 UMask=0077
 LimitCORE=0
 TimeoutStartSec=45
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tramitia-pdf-reaper

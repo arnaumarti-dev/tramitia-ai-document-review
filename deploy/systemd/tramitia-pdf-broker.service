@@ -42,6 +42,9 @@ LockPersonality=true
 MemoryMax=1G
 TasksMax=64
 TimeoutStopSec=20
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tramitia-pdf-broker
 
 [Install]
 WantedBy=multi-user.target

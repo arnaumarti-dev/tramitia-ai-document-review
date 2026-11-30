@@ -6,6 +6,7 @@ not a true security sandbox; production needs OS/container separation.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -18,6 +19,8 @@ import sys
 import threading
 import time
 import uuid
+
+_LOGGER = logging.getLogger(__name__)
 
 MAX_WORKER_SECONDS = 15
 MAX_WORKER_STDOUT_BYTES = 3_000_000
@@ -352,12 +355,14 @@ def _run_disposable_container(
         raise PdfProcessingError(503, "Configuración del contenedor PDF no válida.")
     engine = command[:3]
     from app import pdf_job_health
+    phase = "supervisor_health"
     try:
         require_reaper = pdf_job_health.required()
         if require_reaper:
             pdf_job_health.verify()
             # Single trusted broker, one active slot. Refuse even a young
             # orphan or unexpected labeled container; never launch another.
+            phase = "daemon_check"
             existing = subprocess.run(
                 engine + ["ps", "--all", "--filter", "label=" + _CONTAINER_LABEL,
                           "--format", "{{.ID}}"],
@@ -366,9 +371,13 @@ def _run_disposable_container(
                 timeout=2, check=True,
             )
             if existing.stdout.strip():
+                phase = "prior_job"
                 raise RuntimeError("Prior disposable PDF job still exists")
+            phase = "supervisor_health"
             pdf_job_health.verify()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        # Only fixed vocabulary; never log exception text, paths or PDF data.
+        _LOGGER.warning("TRAMITIA_PDF_ADMISSION_DENIED reason=%s", phase)
         raise PdfProcessingError(
             503, "El supervisor de PDF no está disponible o quedan trabajos pendientes."
         ) from exc
@@ -394,6 +403,7 @@ def _run_disposable_container(
             if remaining.stdout.strip():
                 raise RuntimeError("Disposable PDF container still exists")
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            _LOGGER.error("TRAMITIA_PDF_CLEANUP_UNCONFIRMED")
             if require_reaper:
                 try:
                     pdf_job_health.invalidate()

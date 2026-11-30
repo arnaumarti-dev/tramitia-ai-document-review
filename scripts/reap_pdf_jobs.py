@@ -105,10 +105,13 @@ def main():
         if require_reaper:
             pdf_job_health.publish()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        print("FAIL: PDF job cleanup could not be verified; inspect lab daemon",
+        print("<3>TRAMITIA_PDF_REAPER_FAILED",
               file=sys.stderr)
         return 2
-    print(f"PASS: expired PDF jobs removed: {count}")
+    if count:
+        print(f"<4>TRAMITIA_PDF_EXPIRED_JOBS_REMOVED count={count}")
+    else:
+        print("TRAMITIA_PDF_REAPER_OK")
     return 0
 
 

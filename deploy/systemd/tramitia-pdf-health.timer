@@ -1,0 +1,12 @@
+# LAB ONLY. Enable separately from tramitia-pdf-reaper.timer.
+[Unit]
+Description=Periodic independent TramitIA PDF supervisor health check
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=15s
+AccuracySec=1s
+Unit=tramitia-pdf-health.service
+
+[Install]
+WantedBy=timers.target
