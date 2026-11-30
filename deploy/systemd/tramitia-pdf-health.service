@@ -1,0 +1,25 @@
+# LAB ONLY. Local journal alert; does not deliver email or remote notifications.
+[Unit]
+Description=Check TramitIA PDF supervisor heartbeat independently
+
+[Service]
+Type=oneshot
+User=tramitia-broker
+Group=tramitia-web
+WorkingDirectory=/opt/tramitia
+ExecStart=/opt/tramitia/.venv/bin/python -m scripts.check_pdf_job_health
+Environment=PYTHONDONTWRITEBYTECODE=1
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+InaccessiblePaths=-/run/docker.sock
+RestrictAddressFamilies=AF_UNIX
+UMask=0077
+LimitCORE=0
+TimeoutStartSec=15
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tramitia-pdf-health

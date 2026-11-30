@@ -6,6 +6,7 @@ not a true security sandbox; production needs OS/container separation.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -17,9 +18,14 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
+
+_LOGGER = logging.getLogger(__name__)
 
 MAX_WORKER_SECONDS = 15
 MAX_WORKER_STDOUT_BYTES = 3_000_000
+_CONTAINER_PREFIX = "tramitia-pdf-job-"
+_CONTAINER_LABEL = "org.tramitia.pdf-worker=disposable"
 _WORKER = Path(__file__).with_name("pdf_worker.py")
 # Prevent simultaneous PDF jobs from multiplying the memory budget.
 # This is per web-server process, not a fleet-wide queue.
@@ -73,6 +79,8 @@ def _worker_launch(max_pages: int, max_chars: int) -> tuple[list[str], dict[str,
                    else "unix:///var/run/docker.sock")
     command = [
         "docker", "--host", docker_host, "run", "--rm", "--interactive",
+        "--name", _CONTAINER_PREFIX + uuid.uuid4().hex,
+        "--label", _CONTAINER_LABEL,
         "--pull=never",
         "--network=none", "--read-only", "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
@@ -322,6 +330,91 @@ def _run_bounded_worker(
             child.stdin.close()
 
 
+def _run_disposable_container(
+    command: list[str], data: bytes, environment: dict[str, str],
+) -> subprocess.CompletedProcess:
+    """Run a single-document Docker worker and verify cleanup via local engine.
+
+    Killing the Docker CLI alone does not prove that the daemon stopped the
+    container. Remove and verify this job's unique name, never prune unrelated
+    containers. A daemon outage or uncertain cleanup is a controlled 503.
+    This is not a guarantee against broker/host crashes: an independent
+    host-side lifecycle supervisor remains a deployment requirement.
+    """
+    try:
+        index = command.index("--name")
+        name = command[index + 1]
+    except (ValueError, IndexError) as exc:
+        raise PdfProcessingError(503, "Configuración del contenedor PDF no válida.") from exc
+    if (command[:3] != ["docker", "--host",
+                        ("npipe:////./pipe/docker_engine" if sys.platform == "win32"
+                         else "unix:///var/run/docker.sock")]
+            or command[3:4] != ["run"]
+            or not re.fullmatch(_CONTAINER_PREFIX + r"[0-9a-f]{32}", name)
+            or "--rm" not in command):
+        raise PdfProcessingError(503, "Configuración del contenedor PDF no válida.")
+    engine = command[:3]
+    from app import pdf_job_health
+    phase = "supervisor_health"
+    try:
+        require_reaper = pdf_job_health.required()
+        if require_reaper:
+            pdf_job_health.verify()
+            # Single trusted broker, one active slot. Refuse even a young
+            # orphan or unexpected labeled container; never launch another.
+            phase = "daemon_check"
+            existing = subprocess.run(
+                engine + ["ps", "--all", "--filter", "label=" + _CONTAINER_LABEL,
+                          "--format", "{{.ID}}"],
+                env=environment, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=2, check=True,
+            )
+            if existing.stdout.strip():
+                phase = "prior_job"
+                raise RuntimeError("Prior disposable PDF job still exists")
+            phase = "supervisor_health"
+            pdf_job_health.verify()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        # Only fixed vocabulary; never log exception text, paths or PDF data.
+        _LOGGER.warning("TRAMITIA_PDF_ADMISSION_DENIED reason=%s", phase)
+        raise PdfProcessingError(
+            503, "El supervisor de PDF no está disponible o quedan trabajos pendientes."
+        ) from exc
+    try:
+        return _run_bounded_worker(command, data, environment)
+    finally:
+        try:
+            # --rm usually handles normal exits. Force removal is necessary
+            # after a cancelled/hung CLI, and can report nonzero if --rm won.
+            subprocess.run(
+                engine + ["rm", "--force", name],
+                env=environment, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=3, check=False,
+            )
+            remaining = subprocess.run(
+                engine + ["ps", "--all", "--filter", "name=^/" + name + "$",
+                          "--format", "{{.Names}}"],
+                env=environment, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=2, check=True,
+            )
+            if remaining.stdout.strip():
+                raise RuntimeError("Disposable PDF container still exists")
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            _LOGGER.error("TRAMITIA_PDF_CLEANUP_UNCONFIRMED")
+            if require_reaper:
+                try:
+                    pdf_job_health.invalidate()
+                except (OSError, RuntimeError):
+                    # No success is returned. Admission also checks the daemon.
+                    pass
+            raise PdfProcessingError(
+                503, "No se pudo confirmar la eliminación del contenedor PDF."
+            ) from exc
+
+
 def _parse_pdf_document_unlocked(
     data: bytes,
     *,
@@ -338,7 +431,8 @@ def _parse_pdf_document_unlocked(
         response = _parser_socket_request(data, max_pages, max_chars)
     else:
         command, environment = _worker_launch(max_pages, max_chars)
-        completed = _run_bounded_worker(command, data, environment)
+        runner = _run_disposable_container if backend == "container" else _run_bounded_worker
+        completed = runner(command, data, environment)
 
         if completed.returncode != 0 or len(completed.stdout) > MAX_WORKER_STDOUT_BYTES:
             raise PdfProcessingError(
