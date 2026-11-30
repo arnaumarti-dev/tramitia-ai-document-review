@@ -11,6 +11,7 @@ import tempfile
 from psycopg2 import sql
 
 from scripts import premerge_backup_restore_probe as fixture
+from app.repository import delete_analysis
 
 RESTORED_DB = "tramitia_encrypted_restore_ci"
 MAX_DUMP_BYTES = 16 * 1024 * 1024
@@ -87,11 +88,121 @@ def _assert_empty(conn):
     conn.rollback()
 
 
+def _extra_fixtures(conn, org):
+    """Two additional synthetic reports: one to delete, one in another tenant."""
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO organizations (slug,name) VALUES (%s,%s) RETURNING id",
+                ("encrypted-restore-other-fictional", "Fictional other tenant"),
+            )
+            other = cur.fetchone()[0]
+            reports = []
+            for scope in (org, other):
+                cur.execute(
+                    """INSERT INTO analyses (organization_id,filename,pages,chars,
+                       document_type,score,status,summary,findings_json)
+                       VALUES (%s,'fictional-reconciliation.pdf',1,5,
+                               'subsidy_application',85,'REVISAR','Fictional','[]'::jsonb)
+                       RETURNING id""", (scope,),
+                )
+                reports.append(cur.fetchone()[0])
+        conn.commit()
+        return other, reports[0], reports[1]
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def _capture_test_deletion(source, org, actor, report):
+    # Read the actual committed application event AFTER the backup. Keep
+    # only this minimal tuple outside the restored snapshot, in CI memory.
+    if not delete_analysis(report, org, actor):
+        raise RuntimeError("Synthetic deletion did not succeed")
+    with source.cursor() as cur:
+        cur.execute(
+            """SELECT organization_id,actor_user_id,analysis_id,action,occurred_at
+               FROM analysis_deletion_audit
+               WHERE organization_id=%s AND analysis_id=%s""", (org, report),
+        )
+        events = cur.fetchall()
+        if len(events) != 1 or events[0][:4] != (org, actor, report, "analysis.deleted"):
+            raise RuntimeError("Missing or ambiguous synthetic deletion evidence")
+        event = events[0]
+    source.rollback()
+    return event
+
+
+def _reconcile_test_deletion(target, event, *, org, actor, report):
+    """Rehearse one KNOWN fixture deletion; not a production replay engine.
+
+    Never accept a file of arbitrary deletion commands. The event originates
+    in the still-live synthetic source DB and must match the expected tuple.
+    No assumption of completeness, signature or globally stable IDs is made.
+    """
+    fixture._assert_disposable_ci()
+    if (len(event) != 5 or event[:4] != (org, actor, report, "analysis.deleted")
+            or event[4] is None or event[4].tzinfo is None):
+        raise ValueError("Unexpected synthetic deletion event")
+    try:
+        with target.cursor() as cur:
+            cur.execute("SELECT current_database()")
+            if cur.fetchone() != (RESTORED_DB,):
+                raise RuntimeError("Reconciliation requires the disposable restore")
+            cur.execute("SELECT organization_id FROM analyses WHERE id=%s FOR UPDATE", (report,))
+            present = cur.fetchone()
+            if present is not None and present != (org,):
+                raise RuntimeError("Report identity belongs to a different tenant")
+            cur.execute(
+                """DELETE FROM analyses WHERE id=%s AND organization_id=%s""",
+                (report, org),
+            )
+            # Preserve the event's original timestamp and actor, not a new
+            # administrative deletion time. Reapplying this one event is
+            # idempotent on this exclusive, offline test database.
+            cur.execute(
+                """INSERT INTO analysis_deletion_audit
+                   (organization_id,actor_user_id,analysis_id,action,occurred_at)
+                   SELECT %s,%s,%s,%s,%s WHERE NOT EXISTS (
+                     SELECT 1 FROM analysis_deletion_audit
+                     WHERE organization_id=%s AND actor_user_id=%s
+                     AND analysis_id=%s AND action=%s AND occurred_at=%s
+                   )""", tuple(event) * 2,
+            )
+        target.commit()
+    except Exception:
+        target.rollback()
+        raise
+
+
+def _assert_reconciled(target, event, org, report, control, other, other_report):
+    with target.cursor() as cur:
+        for scope, identity, expected in (
+            (org, report, 0), (org, control, 1), (other, other_report, 1),
+        ):
+            cur.execute(
+                "SELECT COUNT(*) FROM analyses WHERE organization_id=%s AND id=%s",
+                (scope, identity),
+            )
+            if cur.fetchone() != (expected,):
+                raise RuntimeError("Reconciliation changed the wrong report")
+        cur.execute(
+            """SELECT COUNT(*) FROM analysis_deletion_audit
+               WHERE organization_id=%s AND actor_user_id=%s
+                 AND analysis_id=%s AND action=%s AND occurred_at=%s""",
+            event,
+        )
+        if cur.fetchone() != (1,):
+            raise RuntimeError("Reconciliation evidence missing or duplicated")
+    target.rollback()
+
+
 def main():
     fixture._assert_disposable_ci()
     source = fixture._conn(fixture.SOURCE_DB)
     admin = None
     ids = None
+    extra = None
     created = False
     try:
         admin = fixture._conn("postgres")
@@ -101,6 +212,9 @@ def main():
             if cur.fetchone():
                 raise RuntimeError("Refusing to overwrite an existing database")
         ids = fixture._fixture(source)
+        org, actor, control = ids
+        extra = _extra_fixtures(source, org)
+        other, report, other_report = extra
         # Separate temporary locations: only ciphertext is stored in the
         # backup directory. Keys are generated for this disposable drill.
         with tempfile.TemporaryDirectory(prefix="tramitia-age-keys-") as keys, \
@@ -119,6 +233,7 @@ def main():
             _write_private(backup, encrypted)
             del plain, encrypted
             ciphertext = backup.read_bytes()
+            event = _capture_test_deletion(source, org, actor, report)
             with admin.cursor() as cur:
                 cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(RESTORED_DB)))
                 created = True
@@ -139,10 +254,20 @@ def main():
                         raise RuntimeError("Invalid encrypted archive was accepted")
                 restore_verified(ciphertext, identity)
                 fixture._verify(target)
+                # Prove the old backup actually resurrects the deleted fixture.
+                with target.cursor() as cur:
+                    cur.execute("SELECT 1 FROM analyses WHERE id=%s AND organization_id=%s",
+                                (report, org))
+                    if cur.fetchone() != (1,):
+                        raise RuntimeError("Expected deleted fixture in historical backup")
                 target.rollback()
+                for _ in range(2):
+                    _reconcile_test_deletion(target, event, org=org, actor=actor, report=report)
+                    _assert_reconciled(target, event, org, report, control, other, other_report)
             finally:
                 target.close()
         print("CI: encrypted backup restored; tampering, truncation and wrong key rejected")
+        print("CI: post-backup deletion reconciled twice; other reports and tenant preserved")
     finally:
         try:
             if admin is not None:
@@ -159,6 +284,9 @@ def main():
                 if ids is not None:
                     org, user, _ = ids
                     with source.cursor() as cur:
+                        if extra is not None:
+                            cur.execute("DELETE FROM analyses WHERE organization_id=%s", (extra[0],))
+                            cur.execute("DELETE FROM organizations WHERE id=%s", (extra[0],))
                         cur.execute("DELETE FROM analyses WHERE organization_id=%s", (org,))
                         cur.execute("DELETE FROM organizations WHERE id=%s", (org,))
                         cur.execute("DELETE FROM users WHERE id=%s", (user,))
