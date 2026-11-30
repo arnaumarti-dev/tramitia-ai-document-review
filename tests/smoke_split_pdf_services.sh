@@ -100,8 +100,8 @@ import os, socket, errno
 assert os.geteuid() == 65533
 assert not os.path.exists("/run/tramitia/pdf-broker.sock")
 assert not os.path.exists("/var/run/docker.sock")
-# The parser must be unable to save PDF-derived payloads under /tmp,
-# which persists when Docker restarts the same container.
+# The parser must be unable to save PDF-derived payloads under /tmp.
+# Docker clears tmpfs on restart; this probe reduces in-job write surface.
 try:
     with open("/tmp/tramitia-b03-probe-must-not-exist", "wb") as tmp:
         tmp.write(b"synthetic")
