@@ -7,6 +7,7 @@ from psycopg2.extras import RealDictCursor
 
 from app.db import get_conn
 from app.auth import hash_password
+from app import invitation_email
 from app.staff import _actor_role, StaffForbidden, StaffConflict
 
 INVITE_HOURS = 24
@@ -35,7 +36,9 @@ def _lock_organization(cursor, organization_id: int) -> bool:
 def create_invitation(organization_id: int, actor_id: int, email: str, role: str) -> str:
     if role not in ("employee", "admin"):
         raise StaffForbidden()
-    token = secrets.token_urlsafe(32)
+    verified = invitation_email.email_mode()
+    token = ('v2.' if verified else '') + secrets.token_urlsafe(32)
+    code = invitation_email.proof(_digest(token), organization_id, email) if verified else None
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cursor:
@@ -67,6 +70,10 @@ def create_invitation(organization_id: int, actor_id: int, email: str, role: str
                  datetime.now(timezone.utc) + timedelta(hours=INVITE_HOURS)),
             )
         conn.commit()
+        # SMTP must not hold SQL locks. A failed delivery leaves an unused,
+        # undisclosed token; reissue revokes it.
+        if verified:
+            invitation_email.send_proof(email, code)
         return token
     except Exception:
         conn.rollback()
@@ -75,9 +82,14 @@ def create_invitation(organization_id: int, actor_id: int, email: str, role: str
         conn.close()
 
 
-def accept_invitation(token: str, password: str) -> None:
+def accept_invitation(token: str, password: str, email_proof: str | None = None) -> None:
     # Do not process oversized or malformed attacker input.
     if not token or len(token) > 200:
+        raise InvalidInvitation()
+    mode = invitation_email.email_mode()
+    verified = token.startswith('v2.')
+    # The prefix is part of the hashed token. Removing it changes the digest.
+    if (mode and not verified) or (verified and not email_proof):
         raise InvalidInvitation()
     conn = get_conn()
     try:
@@ -113,6 +125,10 @@ def accept_invitation(token: str, password: str) -> None:
             )
             invitation = cursor.fetchone()
             if not invitation:
+                raise InvalidInvitation()
+            if verified and not invitation_email.matches(
+                email_proof, digest, invitation['organization_id'], invitation['email']
+            ):
                 raise InvalidInvitation()
             # A row lock may have waited beyond expiry. Recheck using wall
             # clock after locking, not the transaction's fixed NOW().

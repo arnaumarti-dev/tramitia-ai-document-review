@@ -56,6 +56,44 @@ class InvitationConcurrencyTests(unittest.TestCase):
         finally:
             self.conn.close()
 
+    def test_email_proof_required_and_bound_to_reissue(self):
+        with patch.dict(os.environ, {"TRAMITIA_INVITATION_MODE": "email",
+                                     "TRAMITIA_INVITATION_PROOF_KEY": "ab" * 32}), \
+                patch("app.invitation_email.send_proof") as mailbox:
+            first = create_invitation(self.org, self.managers[0], self.email, "employee")
+            code1 = mailbox.call_args.args[1]
+            self.assertEqual(mailbox.call_args.args[0], self.email)
+            second = create_invitation(self.org, self.managers[0], self.email, "employee")
+            code2 = mailbox.call_args.args[1]
+            self.assertNotEqual(code1, code2)
+            for token, code in ((second, None), (second, code1), (first, code1),
+                                (second, "0" * 64)):
+                with self.assertRaises(InvalidInvitation):
+                    accept_invitation(token, PASSWORD, code)
+            with patch.dict(os.environ, {"TRAMITIA_INVITATION_MODE": "legacy"}):
+                for token in (second, second[3:]):
+                    with self.assertRaises(InvalidInvitation):
+                        accept_invitation(token, PASSWORD)
+            with self.conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM users WHERE email=%s", (self.email,))
+                self.assertEqual(cur.fetchone()[0], 0)
+            self.conn.rollback()
+            accept_invitation(second, PASSWORD, code2)
+            with self.assertRaises(InvalidInvitation):
+                accept_invitation(second, PASSWORD, code2)
+
+    def test_email_delivery_failure_does_not_return_token(self):
+        from app.invitation_email import InvitationDeliveryUnavailable
+        with patch.dict(os.environ, {"TRAMITIA_INVITATION_MODE": "email",
+                                     "TRAMITIA_INVITATION_PROOF_KEY": "ab" * 32}), \
+                patch("app.invitation_email.send_proof", side_effect=InvitationDeliveryUnavailable):
+            with self.assertRaises(InvitationDeliveryUnavailable):
+                create_invitation(self.org, self.managers[0], self.email, "employee")
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM users WHERE email=%s", (self.email,))
+            self.assertEqual(cur.fetchone()[0], 0)
+        self.conn.rollback()
+
     def test_concurrent_reissue_leaves_exactly_one_valid_token(self):
         barrier = threading.Barrier(2)
         def issue(actor):
